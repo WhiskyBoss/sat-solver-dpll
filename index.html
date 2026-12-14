@@ -1,0 +1,532 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SAT 求解器：CDCL 衝突驅動子句學習</title>
+<style>
+:root{--bg:#0f1226;--card:#1a1e3d;--ink:#eef0ff;--mut:#aab0d8;--acc:#7c8cff;--acc2:#ffb454;--ok:#3ddc97;--bad:#ff6b81;--line:#32386b}
+*{box-sizing:border-box}body{margin:0;font-family:system-ui,-apple-system,"Noto Sans TC",sans-serif;background:var(--bg);color:var(--ink);line-height:1.55}
+header{padding:20px 16px 8px;max-width:980px;margin:auto}h1{font-size:1.55rem;margin:0 0 6px}.sub{color:var(--mut);margin:0}
+main{max-width:980px;margin:auto;padding:12px 16px 40px;display:grid;gap:14px}
+.card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:16px}
+.card h2{font-size:1.05rem;margin:0 0 10px}label{display:block;font-size:.9rem;color:var(--mut);margin:10px 0 4px}
+textarea,input,select{width:100%;background:#11142e;color:var(--ink);border:1px solid var(--line);border-radius:10px;padding:10px;font:inherit}
+textarea{font-family:ui-monospace,Menlo,monospace;min-height:130px}
+button{background:var(--acc);color:#0b0e24;border:0;border-radius:10px;padding:10px 16px;font:inherit;font-weight:700;cursor:pointer;margin:6px 6px 0 0}
+button.ghost{background:transparent;color:var(--acc);border:1px solid var(--acc)}button:active{transform:translateY(1px)}
+.row{display:flex;flex-wrap:wrap;gap:10px}.row>div{flex:1 1 150px}
+.stats{display:grid;grid-template-columns:repeat(auto-fit,minmax(105px,1fr));gap:8px}
+.stat{background:#11142e;border:1px solid var(--line);border-radius:10px;padding:8px;text-align:center}.stat b{display:block;font-size:1.25rem;color:var(--acc2)}.stat span{font-size:.78rem;color:var(--mut)}
+.chip{display:inline-block;border:1px solid var(--line);border-radius:999px;padding:2px 10px;margin:2px;font-family:ui-monospace,monospace;font-size:.9rem}
+.chip.t{background:#12352a;border-color:var(--ok)}.chip.f{background:#3a1622;border-color:var(--bad)}
+#verdict{font-size:1.3rem;font-weight:800}.sat{color:var(--ok)}.unsat{color:var(--bad)}
+pre{background:#11142e;border:1px solid var(--line);border-radius:10px;padding:10px;overflow:auto;max-height:260px;font-size:.83rem;white-space:pre-wrap}
+canvas{width:100%;height:auto;background:#11142e;border:1px solid var(--line);border-radius:10px}
+.note{color:var(--mut);font-size:.9rem}.warn{border-left:4px solid var(--acc2);padding-left:10px}
+footer{max-width:980px;margin:auto;padding:0 16px 32px;color:var(--mut);font-size:.88rem}
+table{width:100%;border-collapse:collapse;font-size:.9rem}td,th{border-bottom:1px solid var(--line);padding:5px;text-align:left}
+@media(min-width:760px){.cols{display:grid;grid-template-columns:1fr 1fr;gap:14px}}
+</style>
+</head>
+<body>
+<header>
+<h1>🧩 SAT 求解器（CDCL）</h1>
+<p class="sub">Conflict-Driven Clause Learning：雙監視文字（watched literals）、VSIDS 分支、1UIP 衝突分析、學習子句最小化與回跳（backjumping），全部在你的瀏覽器裡真實執行。</p>
+</header>
+<main>
+<section class="card">
+<h2>1. 輸入 CNF 公式</h2>
+<p class="note">格式：每行一個子句，整數為文字（<code>-3</code> 表示 ¬x₃），子句以 <code>0</code> 或換行結尾；也接受 DIMACS 的 <code>p cnf …</code> 與 <code>c</code> 註解行。</p>
+<div id="presets"></div>
+<label for="cnf">CNF</label>
+<textarea id="cnf" spellcheck="false"></textarea>
+<div class="row">
+<div><label for="decay">VSIDS 衰減因子（0.80–0.99）</label><input id="decay" type="number" min="0.8" max="0.99" step="0.01" value="0.95"></div>
+<div><label for="restart">Luby 重啟</label><select id="restart"><option value="1">開啟</option><option value="0">關閉</option></select></div>
+<div><label for="minimize">學習子句最小化</label><select id="minimize"><option value="1">開啟</option><option value="0">關閉</option></select></div>
+<div><label for="phase">相位保存（phase saving）</label><select id="phase"><option value="1">開啟</option><option value="0">關閉</option></select></div>
+</div>
+<button id="solveBtn">▶ 求解</button>
+<button id="bruteBtn" class="ghost">與暴力枚舉對照（≤22 變數）</button>
+<p id="inputInfo" class="note"></p>
+</section>
+
+<section class="card">
+<h2>2. 結果</h2>
+<p id="verdict">尚未求解</p>
+<div id="assign"></div>
+<div class="stats" id="stats"></div>
+<p id="bruteOut" class="note"></p>
+</section>
+
+<div class="cols">
+<section class="card">
+<h2>3. 最深一次衝突的蘊含圖（implication graph）</h2>
+<canvas id="graph" width="640" height="380"></canvas>
+<p class="note" id="graphNote">節點依決策層級分欄；箭頭由原因子句的前提指向被蘊含的文字，紅色節點為衝突 κ。1UIP 是從決策節點到衝突的所有路徑必經的第一個唯一蘊含點。</p>
+</section>
+<section class="card">
+<h2>4. 學習子句與搜尋紀錄</h2>
+<label>學習子句（前 40 條，含 LBD）</label>
+<pre id="learned">—</pre>
+<label>紀錄（決策／衝突／回跳，節錄）</label>
+<pre id="log">—</pre>
+</section>
+</div>
+
+<section class="card">
+<h2>5. 隨機 3-SAT 產生器</h2>
+<div class="row">
+<div><label for="rn">變數數 n</label><input id="rn" type="number" min="3" max="300" value="50"></div>
+<div><label for="rratio">子句／變數比</label><input id="rratio" type="number" min="1" max="8" step="0.1" value="4.3"></div>
+<div><label for="rseed">種子</label><input id="rseed" type="number" value="42"></div>
+</div>
+<button id="genBtn" class="ghost">產生並填入</button>
+<p class="note warn">相變區提示：隨機 3-SAT 在比值 ≈ 4.26 附近由可滿足轉為不可滿足，也是求解最難的區域。可以試 n=100、比值 4.3，觀察衝突數與重啟次數如何暴增。</p>
+</section>
+
+<section class="card">
+<h2>原理速記（誠實標示）</h2>
+<ul class="note">
+<li><b>雙監視文字</b>：每條子句只監視兩個文字；只有被監視文字變假時才檢查子句，單位傳播因此接近線性掃描 trail。</li>
+<li><b>VSIDS</b>：衝突分析中出現的變數活性 +inc，inc 每衝突除以衰減因子；分支選活性最高的未賦值變數（本實作以線性掃描取代二元堆，教學規模足夠、排序結果相同）。</li>
+<li><b>1UIP</b>：沿蘊含圖反向解析，直到目前決策層只剩一個文字，該文字的否定即學習子句的斷言文字（asserting literal）。</li>
+<li><b>最小化</b>：Sörensson–Biere 遞迴最小化——若某文字的所有前提都已在學習子句內（或為第 0 層），它可被自包容解析消去。</li>
+<li><b>回跳</b>：跳回學習子句中第二高層級，而非逐層回溯；<b>Luby 重啟</b>以 1,1,2,1,1,2,4,…×100 次衝突為預算，學習子句與活性保留。</li>
+<li>子句資料庫削減：每 2000 次衝突在第 0 層刪除一半 LBD&gt;2 的學習子句（保留原因子句與短子句）。這是教學實作，未做 inprocessing、vivification 等現代前處理。</li>
+</ul>
+</section>
+</main>
+<footer>
+<p><b>免責聲明</b>：本網站為非營利教育用途的互動示範，演算法為真實實作但未經工業級驗證，不應作為正式驗證、排程或安全關鍵決策的唯一依據。所有計算皆在本機瀏覽器完成，不上傳任何資料。</p>
+</footer>
+<script>
+"use strict";
+/* ============ utilities ============ */
+function mulberry32(a){return function(){a|=0;a=a+0x6D2B79F5|0;var t=Math.imul(a^a>>>15,1|a);t=t+Math.imul(t^t>>>7,61|t)^t;return((t^t>>>14)>>>0)/4294967296;};}
+function luby(i){ /* i>=1 : 1,1,2,1,1,2,4,... */
+  let k=1; while((1<<k)-1<i) k++;
+  if(i===(1<<k)-1) return 1<<(k-1);
+  return luby(i-(1<<(k-1))+1);
+}
+/* ============ parsing ============ */
+function parseDIMACS(text){
+  const clauses=[]; let cur=[], maxVar=0, declared=null;
+  for(const rawLine of String(text).split(/\r?\n/)){
+    const line=rawLine.trim();
+    if(!line) continue;
+    if(line[0]==="c"||line[0]==="%") continue;
+    if(line[0]==="p"){ const m=line.match(/p\s+cnf\s+(\d+)\s+(\d+)/); if(m) declared={vars:+m[1],clauses:+m[2]}; continue; }
+    for(const tok of line.split(/[\s,;]+/)){
+      if(tok==="") continue;
+      const v=Number(tok);
+      if(!Number.isInteger(v)) throw new Error("無法解析的符號："+tok);
+      if(v===0){ clauses.push(cur); cur=[]; }
+      else { cur.push(v); if(Math.abs(v)>maxVar) maxVar=Math.abs(v); }
+    }
+    if(cur.length && !line.endsWith("0")){ clauses.push(cur); cur=[]; }
+  }
+  if(cur.length) clauses.push(cur);
+  return {clauses, nVars: Math.max(maxVar, declared?declared.vars:0), declared};
+}
+function cleanClauses(input){
+  const out=[]; let taut=0;
+  for(const c of input){
+    const seen=new Set(), lits=[]; let isTaut=false;
+    for(const l of c){ if(seen.has(-l)) isTaut=true; if(!seen.has(l)){seen.add(l);lits.push(l);} }
+    if(isTaut){taut++;continue;}
+    out.push(lits);
+  }
+  return {clauses:out, tautologies:taut};
+}
+/* ============ CDCL solver ============ */
+function solve(inputClauses, opts){
+  opts=opts||{};
+  const decay=opts.decay!=null?opts.decay:0.95;
+  const useRestart=opts.restart!==false;
+  const useMinimize=opts.minimize!==false;
+  const usePhase=opts.phaseSaving!==false;
+  const maxConflicts=opts.maxConflicts!=null?opts.maxConflicts:2000000;
+  const reduceEvery=opts.reduceEvery!=null?opts.reduceEvery:2000;
+  const cleaned=cleanClauses(inputClauses);
+  let nVars=opts.nVars||0;
+  for(const c of cleaned.clauses) for(const l of c) nVars=Math.max(nVars,Math.abs(l));
+  const stats={decisions:0,propagations:0,conflicts:0,learned:0,restarts:0,backjumps:0,
+    maxBackjump:0,minimizedLits:0,learnedLitsBeforeMin:0,reductions:0,removedClauses:0,conflictsAtRestart:[]};
+  const log=[]; const learnedLog=[];
+  const clauses=[]; /* {lits, learnt, lbd} */
+  const litIdx=l=> l>0 ? 2*l : 2*(-l)+1;
+  let watchers=[];
+  function resetWatchers(){ watchers=Array.from({length:2*(nVars+1)+2},()=>[]); }
+  resetWatchers();
+  function attach(idx){ const c=clauses[idx]; if(c.lits.length>=2){ watchers[litIdx(c.lits[0])].push(idx); watchers[litIdx(c.lits[1])].push(idx);} }
+  for(const c of cleaned.clauses){ clauses.push({lits:c.slice(),learnt:false,lbd:0}); attach(clauses.length-1); }
+
+  const assign=new Int8Array(nVars+1); /* 1 true, -1 false, 0 unassigned */
+  const level=new Int32Array(nVars+1);
+  const reason=new Int32Array(nVars+1).fill(-1);
+  const activity=new Float64Array(nVars+1);
+  const polarity=new Int8Array(nVars+1).fill(-1); /* saved phase, default false like MiniSat */
+  const seen=new Uint8Array(nVars+1);
+  for(const c of clauses) for(const l of c.lits) activity[Math.abs(l)]+=1;
+  let trail=[], trailLim=[], qhead=0, varInc=1;
+  const decisionLevel=()=>trailLim.length;
+  const valueLit=l=>{ const a=assign[Math.abs(l)]; return a===0?0:(l>0?a:-a); };
+
+  function enqueue(lit, rsn){
+    const v=Math.abs(lit), val=valueLit(lit);
+    if(val!==0) return val===1;
+    assign[v]= lit>0?1:-1; level[v]=decisionLevel(); reason[v]=rsn;
+    trail.push(lit); return true;
+  }
+  function propagate(){
+    let confl=-1;
+    while(qhead<trail.length){
+      const p=trail[qhead++]; stats.propagations++;
+      const ws=watchers[litIdx(-p)];
+      let i=0,j=0;
+      while(i<ws.length){
+        const cIdx=ws[i], c=clauses[cIdx], lits=c.lits;
+        if(lits[0]===-p){ lits[0]=lits[1]; lits[1]=-p; }
+        /* now lits[1] is the false watched literal */
+        if(valueLit(lits[0])===1){ ws[j++]=cIdx; i++; continue; }
+        let found=false;
+        for(let k=2;k<lits.length;k++){
+          if(valueLit(lits[k])!==-1){
+            const t=lits[1]; lits[1]=lits[k]; lits[k]=t;
+            watchers[litIdx(lits[1])].push(cIdx); found=true; break;
+          }
+        }
+        if(found){ i++; continue; }
+        ws[j++]=cIdx; i++;
+        if(valueLit(lits[0])===-1){
+          confl=cIdx;
+          while(i<ws.length) ws[j++]=ws[i++];
+          break;
+        }
+        enqueue(lits[0], cIdx);
+      }
+      ws.length=j;
+      if(confl!==-1){ qhead=trail.length; return confl; }
+    }
+    return -1;
+  }
+  function bumpVar(v){
+    activity[v]+=varInc;
+    if(activity[v]>1e100){ for(let i=1;i<=nVars;i++) activity[i]*=1e-100; varInc*=1e-100; }
+  }
+  function captureGraph(conflIdx){
+    const nodes=trail.map(l=>({lit:l,level:level[Math.abs(l)],reason:reason[Math.abs(l)]}));
+    const edges=[];
+    for(const l of trail){
+      const r=reason[Math.abs(l)];
+      if(r>=0) for(const q of clauses[r].lits) if(q!==l) edges.push({from:-q,to:l});
+    }
+    const conflictLits=clauses[conflIdx].lits.slice();
+    for(const q of conflictLits) edges.push({from:-q,to:0});
+    return {nodes,edges,conflictLits,decisionLevel:decisionLevel()};
+  }
+  function litRedundant(lit, learntSet, cache){
+    /* Sörensson–Biere: redundant if every leaf of its reason tree is in learntSet or level 0 */
+    const stack=[Math.abs(lit)]; const visited=new Set();
+    while(stack.length){
+      const v=stack.pop();
+      if(visited.has(v)) continue; visited.add(v);
+      if(v!==Math.abs(lit) && (learntSet.has(v)||level[v]===0)) continue;
+      if(cache.has(v)) continue;
+      const r=reason[v];
+      if(r<0) return false; /* decision variable not in learnt set */
+      for(const q of clauses[r].lits){
+        const w=Math.abs(q);
+        if(q=== (assign[w]>0?w:-w) && w===v) continue;
+        if(w===v) continue;
+        if(!(learntSet.has(w)||level[w]===0||cache.has(w))) stack.push(w);
+      }
+    }
+    for(const v of visited) cache.add(v);
+    return true;
+  }
+  function analyze(conflIdx){
+    const learnt=[0]; let pathC=0, p=null, idx=trail.length-1, confl=conflIdx;
+    do{
+      const c=clauses[confl];
+      for(let j=(p===null?0:1); j<c.lits.length; j++){
+        const q=c.lits[j], v=Math.abs(q);
+        if(!seen[v] && level[v]>0){
+          bumpVar(v); seen[v]=1;
+          if(level[v]>=decisionLevel()) pathC++;
+          else learnt.push(q);
+        }
+      }
+      while(!seen[Math.abs(trail[idx])]) idx--;
+      p=trail[idx--];
+      confl=reason[Math.abs(p)];
+      seen[Math.abs(p)]=0; pathC--;
+    }while(pathC>0);
+    learnt[0]=-p;
+    stats.learnedLitsBeforeMin+=learnt.length;
+    let finalClause=learnt;
+    if(useMinimize && learnt.length>1){
+      const learntSet=new Set(learnt.map(l=>Math.abs(l)));
+      const cache=new Set(); const kept=[learnt[0]];
+      for(let i=1;i<learnt.length;i++){
+        if(reason[Math.abs(learnt[i])]>=0 && litRedundant(learnt[i], learntSet, cache)){
+          stats.minimizedLits++;
+        } else kept.push(learnt[i]);
+      }
+      finalClause=kept;
+    }
+    /* LBD + backjump level: move max-level literal to position 1 */
+    let btLevel=0, maxPos=1; const levelsSeen=new Set();
+    for(let i=0;i<finalClause.length;i++){
+      const lv=level[Math.abs(finalClause[i])]; levelsSeen.add(lv);
+      if(i>=1 && lv>btLevel){ btLevel=lv; maxPos=i; }
+    }
+    if(finalClause.length>1){ const t=finalClause[1]; finalClause[1]=finalClause[maxPos]; finalClause[maxPos]=t; }
+    for(let i=1;i<learnt.length;i++) seen[Math.abs(learnt[i])]=0;
+    varInc/=decay;
+    return {clause:finalClause, btLevel, lbd:levelsSeen.size, uip:-p};
+  }
+  function backtrack(toLevel){
+    if(decisionLevel()<=toLevel) return;
+    const target=trailLim[toLevel];
+    for(let i=trail.length-1;i>=target;i--){
+      const v=Math.abs(trail[i]);
+      if(usePhase) polarity[v]=assign[v];
+      assign[v]=0; reason[v]=-1; level[v]=0;
+    }
+    trail.length=target; trailLim.length=toLevel; qhead=Math.min(qhead,trail.length);
+  }
+  function pickBranchVar(){
+    let best=-1,bestAct=-1;
+    for(let v=1;v<=nVars;v++) if(assign[v]===0 && activity[v]>bestAct){bestAct=activity[v];best=v;}
+    return best;
+  }
+  function reduceDB(){
+    if(decisionLevel()!==0) return;
+    const reasonSet=new Set();
+    for(const l of trail) if(reason[Math.abs(l)]>=0) reasonSet.add(reason[Math.abs(l)]);
+    const learntIdx=clauses.map((c,i)=>i).filter(i=>clauses[i].learnt);
+    const removable=learntIdx.filter(i=>clauses[i].lbd>2 && clauses[i].lits.length>2 && !reasonSet.has(i))
+      .sort((a,b)=>(clauses[b].lbd-clauses[a].lbd)||(clauses[b].lits.length-clauses[a].lits.length));
+    const remove=new Set(removable.slice(0,Math.floor(removable.length/2)));
+    if(!remove.size) return;
+    const remap=new Map(); const kept=[];
+    clauses.forEach((c,i)=>{ if(!remove.has(i)){ remap.set(i,kept.length); kept.push(c);} });
+    clauses.length=0; for(const c of kept) clauses.push(c);
+    for(let v=1;v<=nVars;v++) if(reason[v]>=0) reason[v]=remap.has(reason[v])?remap.get(reason[v]):-1;
+    resetWatchers(); clauses.forEach((c,i)=>attach(i));
+    stats.reductions++; stats.removedClauses+=remove.size;
+  }
+
+  /* level-0 units / empty clause */
+  let ok=true;
+  for(let i=0;i<clauses.length;i++){
+    const c=clauses[i];
+    if(c.lits.length===0) ok=false;
+    else if(c.lits.length===1 && !enqueue(c.lits[0], i)) ok=false;
+  }
+  let lastGraph=null, status=null;
+  if(ok && propagate()!==-1) ok=false;
+  if(!ok) status="UNSAT";
+
+  let restartCount=0, conflictsSinceRestart=0;
+  let conflictBudget=useRestart? luby(1)*100 : Infinity;
+  while(status===null){
+    const confl=propagate();
+    if(confl!==-1){
+      stats.conflicts++; conflictsSinceRestart++;
+      { const g=captureGraph(confl);
+        if(!lastGraph||g.decisionLevel>=lastGraph.decisionLevel) lastGraph=g; }
+      if(decisionLevel()===0){ status="UNSAT"; break; }
+      if(stats.conflicts>maxConflicts){ status="UNKNOWN"; break; }
+      const res=analyze(confl);
+      const jump=decisionLevel()-res.btLevel;
+      stats.backjumps++; stats.maxBackjump=Math.max(stats.maxBackjump,jump);
+      backtrack(res.btLevel);
+      clauses.push({lits:res.clause.slice(),learnt:true,lbd:res.lbd});
+      const learntIdx=clauses.length-1; attach(learntIdx);
+      stats.learned++;
+      if(learnedLog.length<200) learnedLog.push({clause:res.clause.slice(),lbd:res.lbd,btLevel:res.btLevel});
+      if(log.length<300) log.push("衝突 #"+stats.conflicts+"：學習 ("+res.clause.join(" ∨ ")+") LBD="+res.lbd+"，回跳至層級 "+res.btLevel+"（跳過 "+jump+" 層）");
+      enqueue(res.clause[0], learntIdx);
+      if(reduceEvery>0 && stats.conflicts%reduceEvery===0 && decisionLevel()===0) reduceDB();
+      if(useRestart && conflictsSinceRestart>=conflictBudget){
+        backtrack(0); stats.restarts++; stats.conflictsAtRestart.push(stats.conflicts);
+        restartCount++; conflictsSinceRestart=0; conflictBudget=luby(restartCount+1)*100;
+        if(log.length<300) log.push("重啟 #"+stats.restarts+"（Luby 預算 "+conflictBudget+" 次衝突）");
+        if(reduceEvery>0 && stats.conflicts>=reduceEvery) reduceDB();
+      }
+    } else {
+      if(useRestart && conflictsSinceRestart>=conflictBudget){
+        backtrack(0); stats.restarts++; stats.conflictsAtRestart.push(stats.conflicts);
+        restartCount++; conflictsSinceRestart=0; conflictBudget=luby(restartCount+1)*100;
+        if(log.length<300) log.push("重啟 #"+stats.restarts+"（Luby 預算 "+conflictBudget+" 次衝突）");
+        if(reduceEvery>0 && stats.conflicts>=reduceEvery) reduceDB();
+        continue;
+      }
+      const v=pickBranchVar();
+      if(v===-1){ status="SAT"; break; }
+      trailLim.push(trail.length); stats.decisions++;
+      const lit=(usePhase?polarity[v]:-1)>0? v : -v;
+      if(log.length<300 && stats.decisions<=60) log.push("決策層 "+decisionLevel()+"：x"+v+" = "+(lit>0?"真":"假")+"（VSIDS 活性 "+activity[v].toFixed(2)+"）");
+      enqueue(lit,-1);
+    }
+  }
+  let assignment=null;
+  if(status==="SAT"){
+    assignment={};
+    for(let v=1;v<=nVars;v++) assignment[v]=assign[v]===1;
+  }
+  return {status,assignment,nVars,stats,learned:learnedLog,log,lastGraph,
+    activity:Array.from(activity.slice(1)),tautologies:cleaned.tautologies};
+}
+function verify(clauses, assignment){
+  if(!assignment) return false;
+  return clauses.every(c=>c.some(l=> assignment[Math.abs(l)]===(l>0)));
+}
+function bruteForce(clauses, nVars){
+  let n=nVars||0; for(const c of clauses) for(const l of c) n=Math.max(n,Math.abs(l));
+  if(n>26) throw new Error("暴力枚舉限 26 變數以內");
+  for(let mask=0;mask<(1<<n);mask++){
+    const a={}; for(let v=1;v<=n;v++) a[v]=!!(mask&(1<<(v-1)));
+    if(verify(clauses,a)) return {status:"SAT",assignment:a};
+  }
+  return {status:"UNSAT",assignment:null};
+}
+/* ============ generators / presets ============ */
+function pigeonhole(pigeons,holes){
+  const v=(p,h)=>p*holes+h+1, clauses=[];
+  for(let p=0;p<pigeons;p++){ const c=[]; for(let h=0;h<holes;h++) c.push(v(p,h)); clauses.push(c); }
+  for(let h=0;h<holes;h++) for(let p=0;p<pigeons;p++) for(let q=p+1;q<pigeons;q++)
+    clauses.push([-v(p,h),-v(q,h)]);
+  return clauses;
+}
+function graphColoring(n,k,edges){
+  const v=(node,c)=>node*k+c+1, clauses=[];
+  for(let i=0;i<n;i++){ const c=[]; for(let col=0;col<k;col++) c.push(v(i,col)); clauses.push(c);
+    for(let a=0;a<k;a++) for(let b=a+1;b<k;b++) clauses.push([-v(i,a),-v(i,b)]); }
+  for(const [a,b] of edges) for(let col=0;col<k;col++) clauses.push([-v(a,col),-v(b,col)]);
+  return clauses;
+}
+function genRandom(n,m,seed,k){
+  k=k||3; const rnd=mulberry32(seed), clauses=[];
+  for(let i=0;i<m;i++){
+    const vars=new Set();
+    while(vars.size<Math.min(k,n)) vars.add(1+Math.floor(rnd()*n));
+    clauses.push([...vars].map(v=>rnd()<0.5?-v:v));
+  }
+  return clauses;
+}
+const toText=clauses=>clauses.map(c=>c.join(" ")+" 0").join("\n");
+const PRESETS=[
+ {name:"簡單 SAT", text:toText([[1,2],[-1,3],[-3,4],[-2,-4],[2,4]]), note:"五個子句的小公式"},
+ {name:"鴿籠原理 PHP(4,3) UNSAT", text:toText(pigeonhole(4,3)), note:"4 隻鴿子放進 3 個洞：必有兩隻同洞"},
+ {name:"鴿籠 PHP(6,5) UNSAT", text:toText(pigeonhole(6,5)), note:"學習子句開始發揮作用"},
+ {name:"圖著色 K4 用 3 色 UNSAT", text:toText(graphColoring(4,3,[[0,1],[0,2],[0,3],[1,2],[1,3],[2,3]])), note:"完全圖 K4 需要 4 色"},
+ {name:"圖著色 Petersen 3 色 SAT", text:toText(graphColoring(10,3,[[0,1],[1,2],[2,3],[3,4],[4,0],[0,5],[1,6],[2,7],[3,8],[4,9],[5,7],[7,9],[9,6],[6,8],[8,5]])), note:"Petersen 圖是 3-可著色的"},
+ {name:"隨機 3-SAT n=50 比值4.3", text:toText(genRandom(50,215,42)), note:"相變區附近"}
+];
+/* ============ UI ============ */
+const $=id=>document.getElementById(id);
+let lastResult=null,lastClauses=null;
+function drawGraph(g){
+  const cv=$("graph"); if(!cv) return;
+  const ctx=cv.getContext&&cv.getContext("2d"); if(!ctx) return;
+  const W=cv.width,H=cv.height; ctx.clearRect(0,0,W,H);
+  if(!g||!g.nodes.length){ ctx.fillStyle="#aab0d8"; ctx.font="15px sans-serif";
+    ctx.fillText("尚無衝突（公式可能直接可滿足，或尚未求解）",18,36); return; }
+  const maxLv=Math.max(1,...g.nodes.map(n=>n.level));
+  const byLevel={}; g.nodes.forEach(n=>{(byLevel[n.level]=byLevel[n.level]||[]).push(n);});
+  const pos=new Map();
+  for(const lv in byLevel){
+    const arr=byLevel[lv], x=60+(W-150)*(+lv)/Math.max(1,maxLv+0.6);
+    arr.forEach((n,i)=>pos.set(n.lit,{x,y:50+(H-90)*(arr.length===1?0.5:i/(arr.length-1||1))}));
+  }
+  const cpos={x:W-48,y:H/2};
+  ctx.strokeStyle="#5a63a8"; ctx.lineWidth=1.2;
+  for(const e of g.edges){
+    const a=pos.get(e.from); if(!a) continue;
+    const b=e.to===0?cpos:pos.get(e.to); if(!b) continue;
+    ctx.beginPath(); ctx.moveTo(a.x,a.y); ctx.lineTo(b.x,b.y); ctx.stroke();
+    const ang=Math.atan2(b.y-a.y,b.x-a.x);
+    ctx.beginPath(); ctx.moveTo(b.x,b.y);
+    ctx.lineTo(b.x-8*Math.cos(ang-0.42),b.y-8*Math.sin(ang-0.42));
+    ctx.lineTo(b.x-8*Math.cos(ang+0.42),b.y-8*Math.sin(ang+0.42));
+    ctx.closePath(); ctx.fillStyle="#5a63a8"; ctx.fill();
+  }
+  for(const n of g.nodes){
+    const p=pos.get(n.lit);
+    ctx.beginPath(); ctx.arc(p.x,p.y,17,0,7);
+    ctx.fillStyle=n.reason===-1?"#7c8cff":"#232856"; ctx.fill();
+    ctx.strokeStyle="#aab0d8"; ctx.stroke();
+    ctx.fillStyle=n.reason===-1?"#0b0e24":"#eef0ff"; ctx.font="bold 11px sans-serif"; ctx.textAlign="center";
+    ctx.fillText((n.lit>0?"x":"¬x")+Math.abs(n.lit),p.x,p.y+4);
+  }
+  ctx.beginPath(); ctx.arc(cpos.x,cpos.y,19,0,7); ctx.fillStyle="#ff6b81"; ctx.fill();
+  ctx.fillStyle="#2a0a12"; ctx.font="bold 15px sans-serif"; ctx.textAlign="center"; ctx.fillText("κ",cpos.x,cpos.y+5);
+  ctx.fillStyle="#aab0d8"; ctx.font="12px sans-serif"; ctx.textAlign="left";
+  ctx.fillText("藍色＝決策節點，其餘＝被蘊含文字；層級由左至右遞增",14,H-12);
+}
+function runSolve(){
+  let parsed;
+  try{ parsed=parseDIMACS($("cnf").value); }
+  catch(e){ $("verdict").textContent="輸入錯誤："+e.message; $("verdict").className="unsat"; return; }
+  lastClauses=parsed.clauses;
+  $("inputInfo").textContent="變數 "+parsed.nVars+" 個、子句 "+parsed.clauses.length+" 條。";
+  const t0=performance.now();
+  const res=solve(parsed.clauses,{nVars:parsed.nVars,decay:parseFloat($("decay").value)||0.95,
+    restart:$("restart").value==="1",minimize:$("minimize").value==="1",phaseSaving:$("phase").value==="1"});
+  const ms=performance.now()-t0; lastResult=res;
+  const v=$("verdict");
+  if(res.status==="SAT"){ v.textContent="✅ SAT（可滿足）— 已驗證賦值滿足全部子句："+verify(parsed.clauses,res.assignment); v.className="sat"; }
+  else if(res.status==="UNSAT"){ v.textContent="⛔ UNSAT（不可滿足）"; v.className="unsat"; }
+  else { v.textContent="❓ UNKNOWN（超過衝突上限）"; v.className="unsat"; }
+  $("assign").innerHTML=res.assignment?
+    Object.keys(res.assignment).map(k=>'<span class="chip '+(res.assignment[k]?"t":"f")+'">x'+k+"="+(res.assignment[k]?"真":"假")+"</span>").join(""):"";
+  const s=res.stats;
+  const items=[["決策",s.decisions],["傳播",s.propagations],["衝突",s.conflicts],["學習子句",s.learned],
+    ["重啟",s.restarts],["最大回跳層數",s.maxBackjump],["最小化刪去文字",s.minimizedLits],
+    ["DB 削減刪除",s.removedClauses],["耗時 ms",ms.toFixed(1)]];
+  $("stats").innerHTML=items.map(([k,val])=>'<div class="stat"><b>'+val+"</b><span>"+k+"</span></div>").join("");
+  $("learned").textContent=res.learned.length?
+    res.learned.slice(0,40).map(x=>"("+x.clause.join(" ∨ ")+")  LBD="+x.lbd).join("\n"):"（無學習子句）";
+  $("log").textContent=res.log.length?res.log.join("\n"):"（無）";
+  $("bruteOut").textContent="";
+  drawGraph(res.lastGraph);
+  $("graphNote").textContent=res.lastGraph?
+    "最深一次衝突發生於決策層 "+res.lastGraph.decisionLevel+"，衝突子句文字："+res.lastGraph.conflictLits.join(", ")+"。節點依層級分欄，紅色 κ 為衝突。":
+    "本次求解沒有發生衝突。";
+}
+function init(){
+  const box=$("presets");
+  PRESETS.forEach((p,i)=>{
+    const b=document.createElement("button"); b.className="ghost"; b.textContent=p.name; b.title=p.note;
+    b.addEventListener("click",()=>{ $("cnf").value=p.text; $("inputInfo").textContent=p.note; runSolve(); });
+    box.appendChild(b);
+  });
+  $("cnf").value=PRESETS[1].text;
+  $("solveBtn").addEventListener("click",runSolve);
+  $("bruteBtn").addEventListener("click",()=>{
+    try{
+      const parsed=parseDIMACS($("cnf").value);
+      if(parsed.nVars>22){ $("bruteOut").textContent="變數超過 22，暴力枚舉太慢，已跳過。"; return; }
+      const bf=bruteForce(parsed.clauses,parsed.nVars);
+      $("bruteOut").textContent="暴力枚舉結果："+bf.status+(lastResult?"；CDCL 結果："+lastResult.status+"；兩者"+(bf.status===lastResult.status?"一致 ✔":"不一致 ✘"):"（請先按求解）");
+    }catch(e){ $("bruteOut").textContent="錯誤："+e.message; }
+  });
+  $("genBtn").addEventListener("click",()=>{
+    const n=Math.max(3,Math.min(300,+$("rn").value||50));
+    const m=Math.round(n*(parseFloat($("rratio").value)||4.3));
+    $("cnf").value=toText(genRandom(n,m,+$("rseed").value||0));
+    $("inputInfo").textContent="已產生隨機 3-SAT：n="+n+"，m="+m+"。按「求解」開始。";
+  });
+  runSolve();
+}
+init(); /* script is at end of body: DOM above is parsed */
+window.__app={parseDIMACS,solve,verify,bruteForce,pigeonhole,graphColoring,genRandom,luby,PRESETS,toText,cleanClauses,
+  getLastResult:()=>lastResult};
+</script>
+</body>
+</html>
